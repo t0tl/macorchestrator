@@ -92,6 +92,121 @@ Run shell syntax checks:
 bash -n bin/bootstrap-host bin/bootstrap-user bin/hostctl
 ```
 
+## Orchestration flow
+
+```mermaid
+flowchart TB
+  U["Developer or external caller"] -->|"POST /api/v1/jobs"| C["Controller API (/api/v1/jobs)"]
+  C -->|validate + store| DB[(Orchestrator SQLite)]
+  C -->|returns job_id| U
+
+  loop["Scheduler loop"]
+  loop -->|sync inventory| SP["Scheduler.sync_providers"]
+  SP --> MS["MacStadiumProvider.sync_nodes"]
+  SP --> SW["ScalewayProvider.sync_nodes"]
+  SP --> LP["LocalProvider.sync_nodes"]
+  MS -->|upsert nodes / provider_instances| DB
+  SW -->|upsert nodes / provider_instances| DB
+  LP -->|upsert nodes from config/manual| DB
+
+  loop -->|pick READY + matching node| SD["Scheduler.dispatch_job"]
+  SD -->|create| LC[("Lease")]
+  SD -->|assign payload + lease_id| NA["Node Agent / Host / macsimworker"]
+  NA -->|build/sim/interactive run| Job["Worker job execution"]
+  Job -->|progress / completion| HC["Agent heartbeat + status"]
+  HC -->|POST /api/v1/leases/{id}/heartbeat| C
+  C -->|store heartbeat/update| DB
+
+  C -->|on terminal status| LC2["Lease complete/fail"]
+  LC2 -->|release node / scale-down candidate checks| DB
+
+  U -->|"GET /api/v1/jobs/{job_id}"| C
+  C -->|job + lease + node status| U
+  U -->|GET /api/v1/nodes| C
+  C -->|pool and provider state| U
+```
+
+The diagram shows:
+- Controller API is the source of truth for jobs and lease state.
+- Providers are adapters that normalize node inventory into the same node table.
+- Nodes remain authoritative for execution, while the scheduler arbitrates placement and lifecycle.
+- Lease heartbeat is the mechanism used for liveness and recovery.
+
+## Scaleway provider
+
+Scaleway support is configured with a provider block in [`config/orchestrator.example.json`](config/orchestrator.example.json) type `scaleway`.
+
+Minimal managed-mode fields:
+
+- `api_base_url` (default: `https://api.scaleway.com`)
+- `api_token` (or `SCW_SECRET_KEY`)
+- `project_id` (or `SCW_PROJECT_ID`, fallback `SCW_DEFAULT_PROJECT_ID`)
+- `zone` (required for managed mode)
+- `instance_prefix`
+- `commercial_type`
+- `image_id`
+- `boot_volume_gb`
+- `auto_bootstrap_agent` (set false if you prefer static `user_data`)
+- `bootstrap_template` (default `bin/scaleway-agent-bootstrap.sh`)
+- `bootstrap_repo_dir`, `bootstrap_repo_url`, `bootstrap_repo_ref`
+- `controller_url` and `agent_secret`
+- autoscaling bounds: `min_nodes`, `max_nodes`, `scale_up_step`, `scale_down_step`, `scale_threshold_up`, `scale_threshold_down`, `scale_cooldown_seconds`, `scale_idle_grace_seconds`
+
+Example bootstrap variables for Scaleway-managed macOS images:
+
+```bash
+export MAC_NODE_PROVIDER=scaleway
+export MAC_NODE_PROVIDER_INSTANCE_ID=<orchestrator-node-id>
+export MAC_NODE_ID=<same-orchestrator-node-id>
+export MAC_NODE_REGION=fr-par
+export MAC_NODE_ZONE=fr-par-1
+export MAC_NODE_SECRET=<shared agent secret>
+export ORCHESTRATOR_URL=http://<controller-ip>:8080
+```
+
+When `auto_bootstrap_agent` is true, provisioning injects a complete `node-agent.generated.json` and starts
+the agent automatically via the template. The bootstrap script:
+
+- writes generated node config,
+- sets required orchestration env values in the worker env file,
+- installs a launchd agent (`PLIST_LABEL`) so the orchestrator agent starts automatically on boot/restart, and
+- keeps a background fallback via `nohup` if launchd setup is unavailable.
+
+The start command used is:
+
+```bash
+python3 -m orchestrator.cli agent --config <generated-node-config>
+```
+
+To make this work, your Scaleway image must expose port `9001`, and your controller URL should be reachable from the instance.
+
+The node registration payload sent by each instance is `MAC_NODE_PROVIDER_INSTANCE_ID`, `MAC_NODE_REGION`, and `MAC_NODE_ZONE`.
+
+Important: the controller reads these values from process environment, not only from plain `VAR=value` lines. If you keep them in `config/orchestrator.env`, make them exported before launch:
+
+```bash
+set -a
+source config/orchestrator.env
+set +a
+./bin/mac-orchestrator controller --config config/orchestrator.example.json
+```
+
+Scaleway credentials used by the provider are:
+
+- `SCW_SECRET_KEY` (required). `SCW_TOKEN` is accepted as a compatibility alias.
+- `SCW_DEFAULT_PROJECT_ID` (or `SCW_PROJECT_ID`) (required)
+- `SCW_DEFAULT_ZONE` (optional if `zone` is set in provider config)
+
+`SCW_ACCESS_KEY` and `SCW_API_TOKEN` are not used by this provider.
+
+To discover live controller node mapping from the CLI side run:
+
+```bash
+./bin/orchestrator-discovery --output table
+```
+
+It prints `controller_ip`, `server_id` (the Scaleway instance ID) and `hostname` for each registered node.
+
 ## Cerebras API chat app
 
 This repository now includes a small CLI app that talks to a Cerebras chat-completions API.
@@ -126,3 +241,27 @@ This repository now includes a small CLI app that talks to a Cerebras chat-compl
    - `--temperature`
 
 The entry point is also available as `cerebras-chat` if installed as a package.
+
+
+## Type checking
+
+This project is validated with [`ty`](https://docs.astral.sh/ty/), Astral's Python type checker.
+
+Install options:
+
+```bash
+python3 -m pip install ty
+# OR
+uv add --dev ty
+```
+
+Run type checks:
+
+```bash
+# project root
+ty check src/
+# or with uv-managed env
+uv run ty check
+```
+
+If dependencies are in a virtual environment, activate it before running `ty check` so type discovery works.

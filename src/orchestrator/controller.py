@@ -4,7 +4,7 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import time
 from typing import Any, Dict, Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from .config import OrchestratorConfig
 from .models import JobSpec, JobType, JobStatus, NodeProfile, NodeStatus, ProviderState
@@ -59,7 +59,7 @@ class ControllerAPI(BaseHTTPRequestHandler):
         parts = [segment for segment in parsed.path.split("/") if segment]
         if not parts:
             return "", ""
-        if len(parts) == 4 and parts[0] == "api" and parts[1] == "v1" and parts[2] == "agents":
+        if len(parts) >= 4 and parts[0] == "api" and parts[1] == "v1" and parts[2] == "agents":
             return "agents", parts[3]
         return "", ""
 
@@ -113,6 +113,10 @@ class ControllerAPI(BaseHTTPRequestHandler):
             self._list_nodes()
             return
 
+        if path == "/api/v1/jobs":
+            self._list_jobs(parsed.query)
+            return
+
         if path == "/api/v1/metrics":
             self._metrics()
             return
@@ -140,7 +144,11 @@ class ControllerAPI(BaseHTTPRequestHandler):
             self._json(400, {"error": "required_labels must be an object"})
             return
 
-        duration = int(payload.get("duration_minutes", 60) or 60)
+        try:
+            duration = int(payload.get("duration_minutes", 60) or 60)
+        except (TypeError, ValueError):
+            self._json(400, {"error": "duration_minutes must be an integer"})
+            return
         if duration <= 0:
             self._json(400, {"error": "duration_minutes must be greater than 0"})
             return
@@ -153,7 +161,7 @@ class ControllerAPI(BaseHTTPRequestHandler):
             return
 
         pool_preference = payload.get("pool_preference")
-        if pool_preference not in {None, "", "auto", "local", "macstadium"}:
+        if pool_preference not in {None, "", "auto", "local", "macstadium", "scaleway"}:
             self._json(400, {"error": "invalid pool_preference"})
             return
 
@@ -169,6 +177,14 @@ class ControllerAPI(BaseHTTPRequestHandler):
             self._json(400, {"error": "max_retries must be an integer"})
             return
 
+        max_cost = payload.get("max_cost_per_hour")
+        if max_cost is not None:
+            try:
+                max_cost = float(max_cost)
+            except (TypeError, ValueError):
+                self._json(400, {"error": "max_cost_per_hour must be a number"})
+                return
+
         job = JobSpec(
             job_type=job_type,
             duration_minutes=duration,
@@ -178,8 +194,7 @@ class ControllerAPI(BaseHTTPRequestHandler):
             required_labels=required_labels,
             need_screen_share=need_screen_share,
             pool_preference=payload.get("pool_preference"),
-            max_cost_per_hour=payload.get("max_cost_per_hour"),
-            priority=int(payload.get("priority", 100)),
+            max_cost_per_hour=max_cost,
             priority=priority,
             max_retries=max_retries,
             payload=dict(payload.get("payload", {})),
@@ -188,6 +203,52 @@ class ControllerAPI(BaseHTTPRequestHandler):
 
         job_id = self.server.store.create_job(job)
         self._json(201, {"job_id": job_id, "status": "queued"})
+
+    def _list_jobs(self, raw_query: str) -> None:
+        params = parse_qs(raw_query or "")
+
+        statuses: list[str] = []
+        for raw in params.get("status", []):
+            statuses.extend(item.strip() for item in raw.split(",") if item.strip())
+
+        try:
+            limit = int(params.get("limit", ["100"])[0])
+            if limit <= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            self._json(400, {"error": "limit must be a positive integer"})
+            return
+
+        if statuses:
+            jobs = self.server.store.list_jobs(status=statuses, limit=limit)
+        else:
+            jobs = self.server.store.list_jobs(limit=limit)
+
+        self._json(
+            200,
+            {
+                "jobs": [
+                    {
+                        "job_id": job.job_id,
+                        "type": job.job_type.value,
+                        "status": job.status.value,
+                        "duration_minutes": job.duration_minutes,
+                        "need_screen_share": job.need_screen_share,
+                        "pool_preference": job.pool_preference,
+                        "priority": job.priority,
+                        "created_at": job.created_at,
+                        "updated_at": job.updated_at,
+                        "attempts": job.attempts,
+                        "max_retries": job.max_retries,
+                        "lease_id": job.lease_id,
+                    }
+                    for job in jobs
+                ],
+                "count": len(jobs),
+                "limit": limit,
+                "status_filter": statuses or None,
+            },
+        )
 
     def _cancel_job(self, job_id: str) -> None:
         ok = self.server.scheduler.cancel_job(job_id)
@@ -306,6 +367,11 @@ class ControllerAPI(BaseHTTPRequestHandler):
         self._json(200, {"agent_id": agent_id, "status": "reported"})
 
     def _list_nodes(self) -> None:
+        provider_instances = {
+            row.node_id: row.provider_instance_id
+            for row in self.server.store.list_provider_instances()
+            if row.node_id and row.provider_instance_id
+        }
         nodes = [
             {
                 "node_id": node.node_id,
@@ -326,6 +392,8 @@ class ControllerAPI(BaseHTTPRequestHandler):
                 "failure_count": node.failure_count,
                 "screen_share_url": node.screen_share_url,
                 "provider_state": node.provider_state.value if hasattr(node.provider_state, "value") else node.provider_state,
+                "provider_instance_id": node.provider_instance_id or provider_instances.get(node.node_id),
+                "managed_by_provider": bool(node.provider_instance_id or provider_instances.get(node.node_id)),
             }
             for node in self.server.store.list_nodes()
         ]
@@ -335,6 +403,46 @@ class ControllerAPI(BaseHTTPRequestHandler):
         jobs = self.server.store.list_jobs(limit=1000)
         leases = self.server.store.list_active_leases()
         nodes = self.server.store.list_nodes()
+        provider_names = sorted({node.provider for node in nodes})
+        provider_metrics: Dict[str, Any] = {}
+        for provider_name in provider_names:
+            provider_nodes = [node for node in nodes if node.provider == provider_name]
+            provider_instances = self.server.store.list_provider_instances(provider=provider_name)
+            provider_state = self.server.store.get_provider_state(provider_name)
+            total_slots = sum(int(node.available_slots) for node in provider_nodes if node.status in {NodeStatus.READY, NodeStatus.BUSY})
+            running_slots = 0
+            provisioned_nodes = 0
+            provisioned_instances = len(provider_instances)
+            running_instances = 0
+            for node in provider_nodes:
+                if node.status == NodeStatus.BUSY:
+                    running_slots += 1
+                if node.provider_instance_id:
+                    provisioned_nodes += 1
+            for instance in provider_instances:
+                if str(instance.status or "").lower() in {"running", "ready", "active"}:
+                    running_instances += 1
+            active_slots = 0
+            for lease in leases:
+                lease_node = self.server.store.get_node(lease.node_id)
+                if lease_node and lease_node.provider == provider_name:
+                    active_slots += 1
+
+            provider_metrics[provider_name] = {
+                "total_nodes": len(provider_nodes),
+                "running_nodes": sum(1 for node in provider_nodes if node.status == NodeStatus.BUSY),
+                "provisioned_nodes": provisioned_nodes,
+                "total_slots": total_slots,
+                "running_slots": running_slots,
+                "provider_instances": provisioned_instances,
+                "running_provider_instances": running_instances,
+                "active_leases": active_slots,
+                "utilization": (active_slots / total_slots) if total_slots else 0.0,
+                "last_scale_action": provider_state.get("last_scale_action"),
+                "last_scale_error": provider_state.get("last_error"),
+                "last_scale_ts": provider_state.get("last_scale_ts"),
+                "state": provider_state,
+            }
         self._json(
             200,
             {
@@ -343,6 +451,7 @@ class ControllerAPI(BaseHTTPRequestHandler):
                 "nodes_total": len(nodes),
                 "jobs_by_status": _group_count([job.status.value for job in jobs]),
                 "nodes_by_status": _group_count([node.status.value for node in nodes]),
+                "providers": provider_metrics,
             },
         )
 
@@ -366,6 +475,9 @@ class OrchestratorHTTPServer(ThreadingHTTPServer):
 def _node_profile_from_payload(agent_id: str, payload: Dict[str, Any]) -> Optional[NodeProfile]:
     status_value = str(payload.get("status", "READY"))
     provider_state_value = str(payload.get("provider_state", ProviderState.READY.value))
+    provider_instance_id = payload.get("provider_instance_id")
+    if isinstance(provider_instance_id, str) and not provider_instance_id.strip():
+        provider_instance_id = None
 
     return NodeProfile(
         node_id=agent_id,
@@ -381,6 +493,7 @@ def _node_profile_from_payload(agent_id: str, payload: Dict[str, Any]) -> Option
         memory_mb=payload.get("memory_mb"),
         cpu_cores=payload.get("cpu_cores"),
         supports_screen_share=bool(payload.get("supports_screen_share", False)),
+        provider_instance_id=provider_instance_id,
         static_or_ephemeral=bool(payload.get("static_or_ephemeral", True)),
         available_slots=int(payload.get("available_slots", 1)),
         cost_per_hour=payload.get("cost_per_hour"),

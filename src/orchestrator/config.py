@@ -21,7 +21,7 @@ class OrchestratorConfig:
     dispatch_interval_seconds: int = 5
     node_offline_after_seconds: int = 90
     max_job_retries: int = 2
-    provider_preference: List[str] = field(default_factory=lambda: ["macstadium", "local"])
+    provider_preference: List[str] = field(default_factory=lambda: ["scaleway", "macstadium", "local"])
     providers: List[Dict[str, Any]] = field(default_factory=list)
     db_path: str = "./.mac-orchestrator/db.sqlite"
 
@@ -55,7 +55,7 @@ class OrchestratorConfig:
                 os.environ.get("ORCHESTRATOR_NODE_OFFLINE_SECONDS", data.get("node_offline_after_seconds", 90))
             ),
             max_job_retries=int(os.environ.get("ORCHESTRATOR_MAX_JOB_RETRIES", data.get("max_job_retries", 2))),
-            provider_preference=list(data.get("provider_preference", ["macstadium", "local"])),
+            provider_preference=list(data.get("provider_preference", ["scaleway", "macstadium", "local"])),
             providers=list(data.get("providers", [])),
             db_path=os.environ.get("ORCHESTRATOR_DB", data.get("db_path", "./.mac-orchestrator/db.sqlite")),
         )
@@ -70,6 +70,7 @@ class AgentConfig:
     host: str = "0.0.0.0"
     port: int = 9001
     provider: str = "local"
+    provider_instance_id: str | None = None
     region: str | None = None
     zone: str | None = None
     hostname: str | None = None
@@ -87,18 +88,29 @@ class AgentConfig:
         if path:
             cfg = Path(path)
             if cfg.exists():
-                loaded = json.loads(cfg.read_text(encoding="utf-8"))
+                loaded = _load_agent_config_file(cfg)
                 if isinstance(loaded, dict):
                     defaults = loaded
 
+        provider = os.environ.get("MAC_NODE_PROVIDER", defaults.get("provider", "local"))
+        provider_instance_id = os.environ.get("MAC_NODE_PROVIDER_INSTANCE_ID", defaults.get("provider_instance_id"))
+
         return cls(
-            agent_id=os.environ.get("MAC_NODE_ID", defaults.get("agent_id") or defaults.get("agent-id") or "agent-1"),
+            agent_id=(
+                os.environ.get("MAC_NODE_ID")
+                or (provider_instance_id if provider == "scaleway" else None)
+                or defaults.get("agent_id")
+                or defaults.get("agent-id")
+                or defaults.get("agent_id_fallback")
+                or "agent-1"
+            ),
             orchestrator_url=os.environ.get("ORCHESTRATOR_URL", defaults.get("orchestrator_url", "http://127.0.0.1:8080")),
             agent_secret=os.environ.get("MAC_NODE_SECRET", defaults.get("agent_secret", defaults.get("agent-shared-secret", ""))),
             worker_env_file=os.environ.get("WORKER_ENV_FILE", defaults.get("worker_env_file", "config/worker.env")),
             host=os.environ.get("MAC_NODE_HOST", defaults.get("host", "0.0.0.0")),
             port=int(os.environ.get("MAC_NODE_PORT", defaults.get("port", 9001))),
-            provider=os.environ.get("MAC_NODE_PROVIDER", defaults.get("provider", "local")),
+            provider=provider,
+            provider_instance_id=provider_instance_id,
             region=os.environ.get("MAC_NODE_REGION", defaults.get("region")),
             zone=os.environ.get("MAC_NODE_ZONE", defaults.get("zone")),
             hostname=os.environ.get("MAC_NODE_HOSTNAME", defaults.get("hostname")),
@@ -118,3 +130,33 @@ def _to_bool(value: Any) -> bool:
     if value in {None, "", 0, "0", "false", "False", "FALSE"}:
         return False
     return True
+
+
+def _load_agent_config_file(cfg: Path) -> Dict[str, Any]:
+    raw = cfg.read_text(encoding="utf-8")
+    try:
+        loaded = json.loads(raw)
+        if isinstance(loaded, dict):
+            return loaded
+    except json.JSONDecodeError:
+        pass
+
+    values: Dict[str, str] = {}
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and (
+            (value.startswith('"') and value.endswith('"'))
+            or (value.startswith("'") and value.endswith("'"))
+        ):
+            value = value[1:-1]
+        values[key] = value
+    return values

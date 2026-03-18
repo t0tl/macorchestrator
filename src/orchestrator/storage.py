@@ -12,6 +12,7 @@ from .models import (
     JobSpec,
     Lease,
     LeaseStatus,
+    ProviderInstanceProfile,
     NodeProfile,
     NodeStatus,
     JobType,
@@ -66,6 +67,7 @@ class OrchestratorStore:
                   zone TEXT,
                   hostname TEXT,
                   agent_url TEXT NOT NULL,
+                  provider_instance_id TEXT,
                   status TEXT NOT NULL,
                   labels TEXT NOT NULL,
                   xcode_versions TEXT NOT NULL,
@@ -81,6 +83,25 @@ class OrchestratorStore:
                   heartbeat_fails INTEGER NOT NULL DEFAULT 0,
                   failure_count INTEGER NOT NULL DEFAULT 0,
                   provider_state TEXT NOT NULL DEFAULT 'READY'
+                )
+                """
+            )
+            self.conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS provider_instances (
+                  provider TEXT NOT NULL,
+                  provider_instance_id TEXT PRIMARY KEY,
+                  node_id TEXT,
+                  status TEXT,
+                  desired_status TEXT,
+                  region TEXT,
+                  zone TEXT,
+                  hostname TEXT,
+                  ip TEXT,
+                  agent_url TEXT,
+                  created_at REAL NOT NULL,
+                  updated_at REAL NOT NULL,
+                  metadata_json TEXT NOT NULL
                 )
                 """
             )
@@ -123,6 +144,12 @@ class OrchestratorStore:
                 )
                 """
             )
+
+            nodes_columns = {
+                row["name"] for row in self.conn.execute("PRAGMA table_info(nodes)").fetchall()
+            }
+            if "provider_instance_id" not in nodes_columns:
+                self.conn.execute("ALTER TABLE nodes ADD COLUMN provider_instance_id TEXT")
 
     def close(self) -> None:
         self.conn.close()
@@ -375,19 +402,20 @@ class OrchestratorStore:
             self.conn.execute(
                 """
                 INSERT INTO nodes (
-                    node_id, provider, region, zone, hostname, agent_url, status,
+                    node_id, provider, region, zone, hostname, agent_url, provider_instance_id, status,
                     labels, xcode_versions, runtimes, memory_mb, cpu_cores,
                     supports_screen_share, static_or_ephemeral, available_slots,
                     cost_per_hour, screen_share_url, heartbeat_at, heartbeat_fails,
                     failure_count, provider_state
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(node_id) DO UPDATE SET
                     provider = excluded.provider,
                     region = excluded.region,
                     zone = excluded.zone,
                     hostname = excluded.hostname,
                     agent_url = excluded.agent_url,
+                    provider_instance_id = COALESCE(NULLIF(excluded.provider_instance_id, ''), provider_instance_id),
                     status = excluded.status,
                     labels = excluded.labels,
                     xcode_versions = excluded.xcode_versions,
@@ -409,6 +437,7 @@ class OrchestratorStore:
                     node.zone,
                     node.hostname,
                     node.agent_url,
+                    node.provider_instance_id,
                     node.status.value,
                     json.dumps(node.labels),
                     json.dumps(node.xcode_versions),
@@ -446,6 +475,136 @@ class OrchestratorStore:
     def get_node(self, node_id: str) -> Optional[NodeProfile]:
         row = self.conn.execute("SELECT * FROM nodes WHERE node_id = ?", (node_id,)).fetchone()
         return self._node_from_row(row) if row else None
+
+    def get_provider_state(self, provider_name: str) -> Dict[str, Any]:
+        row = self.conn.execute(
+            "SELECT state_json FROM provider_states WHERE provider_name = ?",
+            (provider_name,),
+        ).fetchone()
+        if not row:
+            return {}
+        return _loads_json(row["state_json"], {})
+
+    def upsert_provider_instance(self, profile: ProviderInstanceProfile) -> None:
+        with self._lock, self.conn:
+            now = time.time()
+            if not profile.created_at:
+                profile.created_at = now
+            profile.updated_at = now
+            self.conn.execute(
+                """
+                INSERT INTO provider_instances (
+                    provider, provider_instance_id, node_id, status, desired_status,
+                    region, zone, hostname, ip, agent_url,
+                    created_at, updated_at, metadata_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(provider_instance_id) DO UPDATE SET
+                    provider = excluded.provider,
+                    node_id = COALESCE(excluded.node_id, node_id),
+                    status = COALESCE(excluded.status, status),
+                    desired_status = COALESCE(excluded.desired_status, desired_status),
+                    region = COALESCE(excluded.region, region),
+                    zone = COALESCE(excluded.zone, zone),
+                    hostname = COALESCE(excluded.hostname, hostname),
+                    ip = COALESCE(excluded.ip, ip),
+                    agent_url = COALESCE(excluded.agent_url, agent_url),
+                    updated_at = excluded.updated_at,
+                    metadata_json = COALESCE(excluded.metadata_json, metadata_json)
+                """,
+                (
+                    profile.provider,
+                    profile.provider_instance_id,
+                    profile.node_id,
+                    profile.status,
+                    profile.desired_status,
+                    profile.region,
+                    profile.zone,
+                    profile.hostname,
+                    profile.ip,
+                    profile.agent_url,
+                    profile.created_at,
+                    now,
+                    json.dumps(profile.metadata or {}),
+                ),
+            )
+
+    def set_provider_instance_status(
+        self,
+        provider_instance_id: str,
+        *,
+        status: Optional[str] = None,
+        desired_status: Optional[str] = None,
+        node_id: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        updates = []
+        params: List[Any] = []
+        if status is not None:
+            updates.append("status = ?")
+            params.append(status)
+        if desired_status is not None:
+            updates.append("desired_status = ?")
+            params.append(desired_status)
+        if node_id is not None:
+            updates.append("node_id = ?")
+            params.append(node_id)
+        if metadata is not None:
+            updates.append("metadata_json = ?")
+            params.append(json.dumps(metadata))
+
+        updates.append("updated_at = ?")
+        params.append(time.time())
+        params.append(provider_instance_id)
+
+        if not updates:
+            return
+
+        with self._lock, self.conn:
+            self.conn.execute(
+                f"UPDATE provider_instances SET {', '.join(updates)} WHERE provider_instance_id = ?",
+                tuple(params),
+            )
+
+    def delete_provider_instance(self, provider_instance_id: str) -> None:
+        with self._lock, self.conn:
+            self.conn.execute(
+                "DELETE FROM provider_instances WHERE provider_instance_id = ?",
+                (provider_instance_id,),
+            )
+
+    def list_provider_instances(
+        self,
+        provider: Optional[str] = None,
+        status: Optional[str] = None,
+    ) -> List[ProviderInstanceProfile]:
+        query = "SELECT * FROM provider_instances"
+        params: List[Any] = []
+        filters = []
+        if provider is not None:
+            filters.append("provider = ?")
+            params.append(provider)
+        if status is not None:
+            filters.append("status = ?")
+            params.append(status)
+        if filters:
+            query += " WHERE " + " AND ".join(filters)
+        rows = self.conn.execute(query, tuple(params)).fetchall()
+        return [self._provider_instance_from_row(row) for row in rows]
+
+    def get_provider_instance(self, provider_instance_id: str) -> Optional[ProviderInstanceProfile]:
+        row = self.conn.execute(
+            "SELECT * FROM provider_instances WHERE provider_instance_id = ?",
+            (provider_instance_id,),
+        ).fetchone()
+        return self._provider_instance_from_row(row) if row else None
+
+    def get_provider_instance_by_node(self, node_id: str) -> Optional[ProviderInstanceProfile]:
+        row = self.conn.execute(
+            "SELECT * FROM provider_instances WHERE node_id = ?",
+            (node_id,),
+        ).fetchone()
+        return self._provider_instance_from_row(row) if row else None
 
     def node_heartbeat(self, node_id: str, *, heartbeat_at: Optional[float] = None) -> None:
         if heartbeat_at is None:
@@ -539,6 +698,9 @@ class OrchestratorStore:
         )
 
     def _node_from_row(self, row: sqlite3.Row) -> NodeProfile:
+        provider_instance_id = row["provider_instance_id"]
+        if isinstance(provider_instance_id, str) and not provider_instance_id.strip():
+            provider_instance_id = None
         return NodeProfile(
             node_id=row["node_id"],
             provider=row["provider"],
@@ -546,6 +708,7 @@ class OrchestratorStore:
             zone=row["zone"],
             hostname=row["hostname"],
             agent_url=row["agent_url"],
+            provider_instance_id=provider_instance_id,
             status=_safe_enum(row["status"], NodeStatus, NodeStatus.OFFLINE),
             labels=_loads_json(row["labels"], {}),
             xcode_versions=_loads_json(row["xcode_versions"], []),
@@ -561,6 +724,24 @@ class OrchestratorStore:
             heartbeat_fails=row["heartbeat_fails"],
             failure_count=row["failure_count"],
             provider_state=_safe_enum(row["provider_state"], ProviderState, ProviderState.READY),
+        )
+
+    def _provider_instance_from_row(self, row: sqlite3.Row) -> ProviderInstanceProfile:
+        metadata = _loads_json(row["metadata_json"], {})
+        return ProviderInstanceProfile(
+            provider=row["provider"],
+            provider_instance_id=row["provider_instance_id"],
+            node_id=row["node_id"],
+            status=row["status"],
+            desired_status=row["desired_status"],
+            region=row["region"],
+            zone=row["zone"],
+            hostname=row["hostname"],
+            ip=row["ip"],
+            agent_url=row["agent_url"],
+            created_at=float(row["created_at"]),
+            updated_at=float(row["updated_at"]),
+            metadata=metadata if isinstance(metadata, dict) else {},
         )
 
 

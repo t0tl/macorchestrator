@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import ssl
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional
+from urllib import error as urllib_error
+from urllib import request as urllib_request
+
+
+@dataclass(frozen=True)
+class EnvConfig:
+    values: Dict[str, str]
+
+    def get(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        value = self.values.get(key)
+        return value if value not in ("", None) else default
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def _parse_env_file(path: Path) -> EnvConfig:
+    values: Dict[str, str] = {}
+    if not path.exists():
+        return EnvConfig(values)
+
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
+            continue
+        if len(value) >= 2 and (
+            (value.startswith('"') and value.endswith('"')) or (value.startswith("'") and value.endswith("'"))
+        ):
+            value = value[1:-1]
+        values[key] = value
+    return EnvConfig(values)
+
+
+def _load_controller_config(path: Path) -> Dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(payload, dict):
+            return payload
+    except json.JSONDecodeError:
+        pass
+    return {}
+
+
+def _request_json(url: str, headers: Dict[str, str]) -> Dict[str, Any]:
+    req = urllib_request.Request(url, headers=headers, method="GET")
+    ctx = ssl.create_default_context()
+    try:
+        with urllib_request.urlopen(req, context=ctx, timeout=15) as response:
+            data = response.read()
+    except urllib_error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"{url} -> {exc.code} {body}") from exc
+    except Exception as exc:
+        raise RuntimeError(f"{url} request failed: {exc}") from exc
+
+    if not data:
+        return {}
+    try:
+        parsed = json.loads(data.decode("utf-8"))
+    except json.JSONDecodeError:
+        return {}
+
+    if isinstance(parsed, dict):
+        return parsed
+    raise RuntimeError(f"{url} did not return a JSON object")
+
+
+def _request_scaleway_servers(
+    zone: str,
+    token: str,
+    headers: Dict[str, str],
+) -> List[Dict[str, Any]]:
+    if not token or not zone:
+        return []
+    headers = dict(headers)
+    headers.setdefault("Accept", "application/json")
+    headers.setdefault("X-Auth-Token", token)
+    payload = _request_json(f"https://api.scaleway.com/apple-silicon/v1alpha1/zones/{zone}/servers", headers)
+    for key in ("servers", "instances", "items", "data"):
+        value = payload.get(key)
+        if isinstance(value, list):
+            return [item for item in value if isinstance(item, dict)]
+    return []
+
+
+def _scaleway_lookup(
+    nodes: Iterable[Dict[str, Any]],
+    env: EnvConfig,
+) -> Dict[str, Dict[str, Any]]:
+    token = env.get("SCW_SECRET_KEY")
+    if not token:
+        return {}
+
+    servers_by_id: Dict[str, Dict[str, Any]] = {}
+    grouped_zones: Dict[str, List[str]] = {}
+    for node in nodes:
+        if node.get("provider") != "scaleway":
+            continue
+        provider_instance_id = str(node.get("provider_instance_id") or "").strip()
+        zone = str((node.get("zone") or "").strip())
+        if not provider_instance_id or not zone:
+            continue
+        grouped_zones.setdefault(zone, []).append(provider_instance_id)
+
+    for zone, instance_ids in grouped_zones.items():
+        for server in _request_scaleway_servers(zone, token, {}):
+            instance_id = str(server.get("id") or server.get("uuid") or "").strip()
+            if not instance_id or instance_id not in instance_ids:
+                continue
+            public_ip = None
+            private_ip = None
+            candidate_public = server.get("public_ip")
+            if isinstance(candidate_public, str):
+                public_ip = candidate_public.strip()
+            elif isinstance(candidate_public, dict):
+                value = candidate_public.get("address")
+                if isinstance(value, str):
+                    public_ip = value.strip()
+
+            candidate_private = server.get("private_ip")
+            if isinstance(candidate_private, str):
+                private_ip = candidate_private.strip()
+            elif isinstance(candidate_private, dict):
+                value = candidate_private.get("address")
+                if isinstance(value, str):
+                    private_ip = value.strip()
+            if not public_ip and isinstance(server.get("public_ips"), list):
+                for entry in server.get("public_ips", []):
+                    if isinstance(entry, str):
+                        public_ip = entry.strip()
+                        break
+                    if isinstance(entry, dict):
+                        value = entry.get("address")
+                        if isinstance(value, str):
+                            public_ip = value.strip()
+                            break
+            if not private_ip and isinstance(server.get("private_ips"), list):
+                for entry in server.get("private_ips", []):
+                    if isinstance(entry, str):
+                        private_ip = entry.strip()
+                        break
+                    if isinstance(entry, dict):
+                        value = entry.get("address")
+                        if isinstance(value, str):
+                            private_ip = value.strip()
+                            break
+
+            servers_by_id[instance_id] = {
+                "name": server.get("name") or server.get("hostname") or "",
+                "state": server.get("state") or server.get("status") or "",
+                "public_ip": public_ip,
+                "private_ip": private_ip,
+                "zone": server.get("zone") or zone,
+            }
+    return servers_by_id
+
+
+def _print_rows(rows: List[Dict[str, Any]], scw: Dict[str, Dict[str, Any]]) -> None:
+    header = "NODE_ID\tPROVIDER\tPROVIDER_INSTANCE_ID\tHOSTNAME\tZONE\tAGENT_URL"
+    print(header)
+    print("-" * len(header))
+    for row in rows:
+        node_id = row.get("node_id") or ""
+        provider = row.get("provider") or ""
+        provider_instance_id = row.get("provider_instance_id") or row.get("provider_instance") or ""
+        hostname = row.get("hostname") or ""
+        zone = row.get("zone") or ""
+        agent_url = row.get("agent_url") or ""
+        print(f"{node_id}\t{provider}\t{provider_instance_id}\t{hostname}\t{zone}\t{agent_url}")
+        if provider == "scaleway" and provider_instance_id:
+            meta = scw.get(provider_instance_id)
+            if meta:
+                scw_name = meta.get("name") or ""
+                scw_public = meta.get("public_ip") or ""
+                scw_private = meta.get("private_ip") or ""
+                scw_state = meta.get("state") or ""
+                scw_zone = meta.get("zone") or ""
+                print(
+                    f"\tScaleway -> name:{scw_name} state:{scw_state} zone:{scw_zone} "
+                    f"public_ip:{scw_public} private_ip:{scw_private}"
+                )
+
+
+def _print_json(payload: Dict[str, Any]) -> None:
+    print(json.dumps(payload, indent=2, sort_keys=True))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Discover orchestrator controller and node mapping")
+    parser.add_argument(
+        "--env",
+        default=str(_repo_root() / "config/orchestrator.env"),
+        help="Path to orchestrator env file",
+    )
+    parser.add_argument(
+        "--config",
+        default=str(_repo_root() / "config/orchestrator.json"),
+        help="Path to orchestrator controller JSON config",
+    )
+    parser.add_argument(
+        "--output",
+        choices=("table", "json"),
+        default="table",
+        help="Output format",
+    )
+    args = parser.parse_args()
+
+    env = _parse_env_file(Path(args.env))
+    conf = _load_controller_config(Path(args.config))
+    if not conf and Path(args.config).name != "orchestrator.example.json":
+        conf = _load_controller_config(_repo_root() / "config/orchestrator.example.json")
+
+    api_host = env.get("ORCHESTRATOR_API_HOST") or str(conf.get("api_host", "127.0.0.1"))
+    api_port = str(env.get("ORCHESTRATOR_API_PORT") or conf.get("api_port", 8080))
+    try:
+        port_int = int(api_port)
+    except (TypeError, ValueError):
+        port_int = 8080
+        api_port = "8080"
+
+    api_url = f"http://{api_host}:{port_int}"
+    api_token = env.get("ORCHESTRATOR_API_TOKEN") or str(conf.get("api_token", "") or "")
+
+    headers = {}
+    if api_token:
+        headers["X-Orchestrator-Token"] = api_token
+
+    health = _request_json(f"{api_url}/api/v1/health", headers)
+    if health.get("status") != "ok":
+        raise RuntimeError(f"Controller health check failed: {health!r}")
+
+    nodes_payload = _request_json(f"{api_url}/api/v1/nodes", headers)
+    nodes = nodes_payload.get("nodes", [])
+    if not isinstance(nodes, list):
+        raise RuntimeError("Controller returned malformed /api/v1/nodes payload")
+
+    scaleway_meta = _scaleway_lookup(nodes, env)
+
+    if args.output == "json":
+        _print_json(
+            {
+                "controller_url": api_url,
+                "controller_host": api_host,
+                "controller_port": port_int,
+                "nodes": nodes,
+                "scaleway_metadata": scaleway_meta,
+            }
+        )
+        return
+
+    print("Controller:")
+    print(f"  URL: {api_url}")
+    print(f"  Health: {health.get('status')}")
+    print("Discovery:")
+    if not nodes:
+        print("  no nodes registered yet")
+        return
+
+    _print_rows(nodes, scaleway_meta)
+    print("\nKey fields:")
+    for row in nodes:
+        print(f"  controller_ip={api_host}")
+        print(f"  server_id={row.get('provider_instance_id')}")
+        print(f"  hostname={row.get('hostname')}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as err:
+        print(f"error: {err}")
+        raise SystemExit(1)

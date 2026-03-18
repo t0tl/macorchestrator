@@ -24,9 +24,13 @@ class ProviderAdapter(ABC):
     def describe_nodes(self) -> List[NodeProfile]:
         raise NotImplementedError
 
+    def reconcile_capacity(self, metrics: Dict[str, Any]) -> None:
+        return
+
 
 def build_provider_instances(configs: List[Dict[str, Any]], store: OrchestratorStore):
     from .providers.macstadium import MacStadiumProvider
+    from .providers.scaleway import ScalewayProvider
     from .providers.local import LocalProvider
 
     providers = []
@@ -36,6 +40,8 @@ def build_provider_instances(configs: List[Dict[str, Any]], store: OrchestratorS
 
         if ptype == "macstadium":
             providers.append(MacStadiumProvider(name, cfg, store))
+        elif ptype == "scaleway":
+            providers.append(ScalewayProvider(name, cfg, store))
         elif ptype == "local":
             providers.append(LocalProvider(name, cfg, store))
         else:

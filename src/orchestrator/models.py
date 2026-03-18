@@ -60,6 +60,23 @@ class ProviderState(str, Enum):
 
 
 @dataclass
+class ProviderInstanceProfile:
+    provider: str
+    provider_instance_id: str
+    node_id: Optional[str] = None
+    status: Optional[str] = None
+    desired_status: Optional[str] = None
+    region: Optional[str] = None
+    zone: Optional[str] = None
+    hostname: Optional[str] = None
+    ip: Optional[str] = None
+    agent_url: Optional[str] = None
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
 class JobSpec:
     job_id: str = field(default_factory=lambda: _new_id("job"))
     job_type: JobType = JobType.BUILD
@@ -133,6 +150,7 @@ class NodeProfile:
     memory_mb: Optional[int] = None
     cpu_cores: Optional[int] = None
     supports_screen_share: bool = False
+    provider_instance_id: Optional[str] = None
     static_or_ephemeral: bool = True
     available_slots: int = 1
     cost_per_hour: Optional[float] = None

@@ -40,10 +40,13 @@ class SimulatorManager:
 
     def resolve_runtime_identifier(self, runtime_spec: str) -> str:
         needle = runtime_spec.strip().lower()
+        available_names: list[str] = []
         for runtime in self.list_runtimes():
             identifier = runtime.get("identifier", "")
             name = runtime.get("name", "")
             version = str(runtime.get("version", ""))
+            if runtime.get("isAvailable", True):
+                available_names.append(str(name))
             values = {
                 identifier.lower(),
                 name.lower(),
@@ -54,7 +57,11 @@ class SimulatorManager:
             if needle in values or needle == name.lower().removeprefix("ios "):
                 if runtime.get("isAvailable", True):
                     return identifier
-        raise RuntimeError(f"Unable to resolve iOS runtime {runtime_spec!r}")
+        if available_names:
+            raise RuntimeError(
+                f"Unable to resolve iOS runtime {runtime_spec!r}. Available runtimes: {', '.join(sorted(available_names))}"
+            )
+        raise RuntimeError(f"Unable to resolve iOS runtime {runtime_spec!r}. No iOS simulator runtimes are installed.")
 
     def resolve_device_type_identifier(self, device_spec: str) -> str:
         needle = device_spec.strip().lower()

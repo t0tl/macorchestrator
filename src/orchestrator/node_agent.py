@@ -274,6 +274,7 @@ class MacNodeAgent:
     def _register_node(self) -> None:
         payload = {
             "provider": self.config.provider,
+            "provider_instance_id": self.config.provider_instance_id,
             "region": self.config.region,
             "zone": self.config.zone,
             "hostname": self.config.hostname,
@@ -306,6 +307,7 @@ class MacNodeAgent:
             current_job = self.current_job
         payload = {
             "provider": self.config.provider,
+            "provider_instance_id": self.config.provider_instance_id,
             "region": self.config.region,
             "zone": self.config.zone,
             "hostname": self.config.hostname,

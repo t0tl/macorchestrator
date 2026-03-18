@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from collections import defaultdict
 from typing import Dict, List, Optional
 
 from .agent_client import assign_job, cancel_job, is_transport_error
@@ -31,6 +32,7 @@ class Scheduler:
     def dispatch(self) -> Dict[str, int]:
         self.sync_providers()
         self._refresh_node_health()
+        self._reconcile_provider_capacity()
 
         pending = self.store.list_jobs(status=[JobStatus.QUEUED.value], limit=100)
         dispatched = 0
@@ -146,6 +148,8 @@ class Scheduler:
             preference = ["local", "macstadium"]
         elif job.pool_preference == "macstadium":
             preference = ["macstadium", "local"]
+        elif job.pool_preference == "scaleway":
+            preference = ["scaleway", "macstadium", "local"]
 
         def sort_key(node):
             n = node
@@ -163,6 +167,40 @@ class Scheduler:
             return (provider_index, cost)
 
         return sorted(nodes, key=sort_key)
+
+    def _reconcile_provider_capacity(self) -> None:
+        active_leases = self.store.list_active_leases()
+        active_by_node = defaultdict(int)
+        for lease in active_leases:
+            active_by_node[lease.node_id] += 1
+
+        for provider in self.providers:
+            total_slots = 0
+            active_slots = 0
+            managed_nodes = 0
+            for node in self.store.list_nodes(provider=provider.provider_name):
+                if not node.provider_instance_id:
+                    continue
+                if node.status in {NodeStatus.READY, NodeStatus.BUSY, NodeStatus.PROVISIONING}:
+                    total_slots += int(node.available_slots)
+                    managed_nodes += 1
+                    active_slots += min(int(node.available_slots), active_by_node.get(node.node_id, 0))
+
+            utilization = 0.0
+            if total_slots > 0:
+                utilization = active_slots / float(total_slots)
+
+            provider.reconcile_capacity(
+                {
+                    "provider_name": provider.provider_name,
+                    "managed_node_count": managed_nodes,
+                    "managed_active_slots": active_slots,
+                    "managed_total_slots": total_slots,
+                    "utilization": utilization,
+                    "provider_type": provider.provider_type,
+                    "sampled_at": time.time(),
+                }
+            )
 
     def _refresh_node_health(self) -> int:
         stale_nodes = self.store.stale_node_cutoff(self.config.node_offline_after_seconds)
@@ -306,6 +344,12 @@ class Scheduler:
             pass
 
     def _release_node(self, node_id: str) -> None:
+        node = self.store.get_node(node_id)
+        if not node:
+            return
+        if node.provider_state == ProviderState.DRAINING:
+            return
+
         self.store.set_node_status(node_id, NodeStatus.READY)
         with self.store._lock:
             self.store.conn.execute(
