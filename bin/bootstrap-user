@@ -1,0 +1,260 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+ENV_FILE="${HOST_ENV_PATH:-${ROOT_DIR}/config/worker.env}"
+
+if [[ ! -f "${ENV_FILE}" ]]; then
+  echo "Missing ${ENV_FILE}" >&2
+  exit 1
+fi
+
+trim_whitespace() {
+  local value="$1"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  printf '%s' "${value}"
+}
+
+load_env_file() {
+  local env_file="$1"
+  local raw_line
+  local key
+  local value
+
+  while IFS= read -r raw_line || [[ -n "${raw_line}" ]]; do
+    raw_line="${raw_line%$'\r'}"
+    [[ "${raw_line}" =~ ^[[:space:]]*$ ]] && continue
+    [[ "${raw_line}" =~ ^[[:space:]]*# ]] && continue
+
+    if [[ "${raw_line}" != *=* ]]; then
+      echo "Invalid env line in ${env_file}: ${raw_line}" >&2
+      exit 1
+    fi
+
+    key="$(trim_whitespace "${raw_line%%=*}")"
+    value="$(trim_whitespace "${raw_line#*=}")"
+
+    if [[ ! "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+      echo "Invalid env key in ${env_file}: ${key}" >&2
+      exit 1
+    fi
+
+    if [[ "${value}" =~ ^\"(.*)\"$ ]]; then
+      value="${BASH_REMATCH[1]}"
+    elif [[ "${value}" =~ ^\'(.*)\'$ ]]; then
+      value="${BASH_REMATCH[1]}"
+    fi
+
+    printf -v "${key}" '%s' "${value}"
+    export "${key}"
+  done < "${env_file}"
+}
+
+load_env_file "${ENV_FILE}"
+
+WORKER_ROOT="${WORKER_ROOT:-${ROOT_DIR}}"
+RUN_DIR="${RUN_DIR:-${WORKER_ROOT}/run}"
+LOG_DIR="${LOG_DIR:-${WORKER_ROOT}/logs}"
+STATE_DIR="${STATE_DIR:-${WORKER_ROOT}/state}"
+ARTIFACT_DIR="${ARTIFACT_DIR:-${WORKER_ROOT}/artifacts}"
+DERIVED_DATA_PATH="${DERIVED_DATA_PATH:-${WORKER_ROOT}/derived-data}"
+XCODE_VERSION="${XCODE_VERSION:-}"
+XCODES_DIRECTORY="${XCODES_DIRECTORY:-/Applications}"
+XCODE_XIP_PATH="${XCODE_XIP_PATH:-}"
+XCODE_APP_PATH="${XCODE_APP_PATH:-}"
+
+if [[ -z "${XCODE_VERSION}" ]]; then
+  echo "XCODE_VERSION must be set in ${ENV_FILE}" >&2
+  exit 1
+fi
+
+ensure_expected_user() {
+  local current_user
+  local expected_user
+
+  current_user="$(id -un)"
+  expected_user="${SERVICE_USER:-}"
+
+  if [[ -z "${expected_user}" || "${current_user}" == "${expected_user}" ]]; then
+    return
+  fi
+
+  cat >&2 <<EOF
+bootstrap-user must run as ${expected_user}, but the current user is ${current_user}.
+Setting SERVICE_USER in the environment does not switch the Unix user.
+
+Use one of these paths:
+- clear SERVICE_USER in ${ENV_FILE}, rerun ${ROOT_DIR}/bin/bootstrap-host, then run ${ROOT_DIR}/bin/bootstrap-user as ${current_user}
+- or move this repo to a path readable by ${expected_user} and run: sudo -iu ${expected_user} ${ROOT_DIR}/bin/bootstrap-user
+EOF
+  exit 1
+}
+
+ensure_runtime_directories() {
+  local path
+
+  for path in "${RUN_DIR}" "${LOG_DIR}" "${STATE_DIR}" "${ARTIFACT_DIR}" "${DERIVED_DATA_PATH}"; do
+    if [[ ! -d "${path}" ]]; then
+      if ! mkdir -p "${path}" 2>/dev/null; then
+        echo "Cannot create ${path}. Run ${ROOT_DIR}/bin/bootstrap-host first, or set WORKER_ROOT and related paths in ${ENV_FILE} to a location writable by $(id -un)." >&2
+        exit 1
+      fi
+    fi
+
+    if [[ ! -w "${path}" ]]; then
+      echo "Path is not writable: ${path}. Run ${ROOT_DIR}/bin/bootstrap-host first, or set WORKER_ROOT and related paths in ${ENV_FILE} to a location writable by $(id -un)." >&2
+      exit 1
+    fi
+  done
+}
+
+ensure_brew_shellenv() {
+  if [[ -x /opt/homebrew/bin/brew ]]; then
+    eval "$(/opt/homebrew/bin/brew shellenv)"
+    return
+  fi
+  if [[ -x /usr/local/bin/brew ]]; then
+    eval "$(/usr/local/bin/brew shellenv)"
+  fi
+}
+
+print_xcodes_auth_guidance() {
+  cat >&2 <<EOF
+xcodes failed during Apple account authentication.
+
+If the output mentions DecodingError or a missing "salt", this is likely the same
+upstream Apple SRP login failure tracked by XcodesOrg:
+- issue #447: https://github.com/XcodesOrg/xcodes/issues/447
+- issue #395: https://github.com/XcodesOrg/xcodes/issues/395
+
+The Xcodes maintainers note that older Apple ID passwords can be missing SRP
+metadata on Apple's side. Resetting the Apple ID password at
+https://account.apple.com/account/manage can refresh that metadata, after which
+rerunning ${ROOT_DIR}/bin/bootstrap-user often succeeds.
+
+If the error continues, bypass xcodes login entirely by downloading Xcode
+manually from Apple Developer Downloads and setting one of these in ${ENV_FILE}:
+- XCODE_XIP_PATH=/absolute/path/to/Xcode.xip
+- XCODE_APP_PATH=/Applications/Xcode.app
+EOF
+}
+
+log_contains_auth_error() {
+  local log_file="$1"
+
+  if command -v rg >/dev/null 2>&1; then
+    rg -qi 'DecodingError|salt' "${log_file}"
+    return
+  fi
+
+  grep -Eqi 'DecodingError|salt' "${log_file}"
+}
+
+resolve_selected_path() {
+  local candidate
+
+  if [[ -n "${XCODE_APP_PATH}" && -d "${XCODE_APP_PATH}/Contents/Developer" ]]; then
+    printf '%s\n' "${XCODE_APP_PATH}/Contents/Developer"
+    return 0
+  fi
+
+  if [[ -d "${XCODES_DIRECTORY}/Xcode-${XCODE_VERSION}.app/Contents/Developer" ]]; then
+    printf '%s\n' "${XCODES_DIRECTORY}/Xcode-${XCODE_VERSION}.app/Contents/Developer"
+    return 0
+  fi
+
+  for candidate in "${XCODES_DIRECTORY}"/Xcode-"${XCODE_VERSION}"*.app; do
+    if [[ -d "${candidate}/Contents/Developer" ]]; then
+      printf '%s\n' "${candidate}/Contents/Developer"
+      return 0
+    fi
+  done
+
+  if [[ -d "${XCODES_DIRECTORY}/Xcode.app/Contents/Developer" ]]; then
+    printf '%s\n' "${XCODES_DIRECTORY}/Xcode.app/Contents/Developer"
+    return 0
+  fi
+
+  return 1
+}
+
+install_xcode() {
+  local selected_path
+  local log_file
+
+  if ! selected_path="$(resolve_selected_path)"; then
+    if ! command -v xcodes >/dev/null 2>&1; then
+      echo "xcodes is required. Run bootstrap-host first, or set XCODE_APP_PATH in ${ENV_FILE}." >&2
+      exit 1
+    fi
+
+    if [[ -n "${XCODES_USERNAME:-}" && -n "${XCODES_PASSWORD:-}" ]]; then
+      export XCODES_USERNAME XCODES_PASSWORD
+    fi
+
+    log_file="$(mktemp "${TMPDIR:-/tmp}/bootstrap-user.xcodes.XXXXXX.log")"
+
+    if [[ -n "${XCODE_XIP_PATH}" ]]; then
+      if [[ ! -f "${XCODE_XIP_PATH}" ]]; then
+        echo "XCODE_XIP_PATH does not exist: ${XCODE_XIP_PATH}" >&2
+        rm -f "${log_file}"
+        exit 1
+      fi
+
+      if ! xcodes install "${XCODE_VERSION}" --path "${XCODE_XIP_PATH}" --directory "${XCODES_DIRECTORY}" 2>&1 | tee "${log_file}"; then
+        if log_contains_auth_error "${log_file}"; then
+          print_xcodes_auth_guidance
+        fi
+        rm -f "${log_file}"
+        exit 1
+      fi
+    else
+      if ! xcodes install "${XCODE_VERSION}" --directory "${XCODES_DIRECTORY}" 2>&1 | tee "${log_file}"; then
+        if log_contains_auth_error "${log_file}"; then
+          print_xcodes_auth_guidance
+        fi
+        rm -f "${log_file}"
+        exit 1
+      fi
+    fi
+
+    if ! xcodes select "${XCODE_VERSION}" --directory "${XCODES_DIRECTORY}" 2>&1 | tee "${log_file}"; then
+      if log_contains_auth_error "${log_file}"; then
+        print_xcodes_auth_guidance
+      fi
+      rm -f "${log_file}"
+      exit 1
+    fi
+
+    rm -f "${log_file}"
+
+    if ! selected_path="$(resolve_selected_path)"; then
+      echo "Xcode ${XCODE_VERSION} appears to have installed, but no app bundle was found in ${XCODES_DIRECTORY}. Set XCODE_APP_PATH in ${ENV_FILE} and rerun bootstrap-user." >&2
+      exit 1
+    fi
+  fi
+
+  sudo xcode-select -s "${selected_path}"
+  sudo xcodebuild -license accept
+  sudo xcodebuild -runFirstLaunch
+  xcodebuild -downloadPlatform iOS
+}
+
+print_next_steps() {
+  cat <<EOF
+
+Xcode bootstrap completed.
+
+Next steps:
+- run ${ROOT_DIR}/bin/hostctl build once REPO_PATH and Xcode project/workspace settings are configured
+- run ${ROOT_DIR}/bin/hostctl recreate-sim on a GUI-capable host if you want a local simulator
+EOF
+}
+
+ensure_brew_shellenv
+ensure_expected_user
+ensure_runtime_directories
+install_xcode
+print_next_steps

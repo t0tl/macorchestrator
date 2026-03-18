@@ -1,0 +1,22 @@
+{
+  "agent_id": "mac-node-01",
+  "provider": "local",
+  "region": "us-local-1",
+  "zone": "studio",
+  "hostname": "local-mac-01",
+  "orchestrator_url": "http://127.0.0.1:8080",
+  "agent_secret": "change-me-strong-secret",
+  "worker_env_file": "config/worker.env",
+  "host": "0.0.0.0",
+  "port": 9001,
+  "xcode_versions": ["26.3"],
+  "runtime_support": ["26.2", "18.0"],
+  "supports_screen_share": true,
+  "available_slots": 1,
+  "report_interval_seconds": 10,
+  "labels": {
+    "pool": "local",
+    "environment": "on-prem"
+  },
+  "screen_share_url": "vnc://localhost:5900"
+}

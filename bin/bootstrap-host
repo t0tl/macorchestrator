@@ -1,0 +1,328 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+ENV_FILE="${HOST_ENV_PATH:-${ROOT_DIR}/config/worker.env}"
+EXAMPLE_ENV="${ROOT_DIR}/config/worker.env.example"
+
+if [[ ! -f "${ENV_FILE}" ]]; then
+  cp "${EXAMPLE_ENV}" "${ENV_FILE}"
+  echo "Created ${ENV_FILE}. Update it and rerun bootstrap-host." >&2
+  exit 1
+fi
+
+trim_whitespace() {
+  local value="$1"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  printf '%s' "${value}"
+}
+
+load_env_file() {
+  local env_file="$1"
+  local raw_line
+  local key
+  local value
+
+  while IFS= read -r raw_line || [[ -n "${raw_line}" ]]; do
+    raw_line="${raw_line%$'\r'}"
+    [[ "${raw_line}" =~ ^[[:space:]]*$ ]] && continue
+    [[ "${raw_line}" =~ ^[[:space:]]*# ]] && continue
+
+    if [[ "${raw_line}" != *=* ]]; then
+      echo "Invalid env line in ${env_file}: ${raw_line}" >&2
+      exit 1
+    fi
+
+    key="$(trim_whitespace "${raw_line%%=*}")"
+    value="$(trim_whitespace "${raw_line#*=}")"
+
+    if [[ ! "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+      echo "Invalid env key in ${env_file}: ${key}" >&2
+      exit 1
+    fi
+
+    if [[ "${value}" =~ ^\"(.*)\"$ ]]; then
+      value="${BASH_REMATCH[1]}"
+    elif [[ "${value}" =~ ^\'(.*)\'$ ]]; then
+      value="${BASH_REMATCH[1]}"
+    fi
+
+    printf -v "${key}" '%s' "${value}"
+    export "${key}"
+  done < "${env_file}"
+}
+
+load_env_file "${ENV_FILE}"
+
+SERVICE_USER="${SERVICE_USER:-}"
+SERVICE_USER_PASSWORD="${SERVICE_USER_PASSWORD:-}"
+WORKER_ROOT="${WORKER_ROOT:-${ROOT_DIR}}"
+RUN_DIR="${RUN_DIR:-${WORKER_ROOT}/run}"
+LOG_DIR="${LOG_DIR:-${WORKER_ROOT}/logs}"
+STATE_DIR="${STATE_DIR:-${WORKER_ROOT}/state}"
+ARTIFACT_DIR="${ARTIFACT_DIR:-${WORKER_ROOT}/artifacts}"
+DERIVED_DATA_PATH="${DERIVED_DATA_PATH:-${WORKER_ROOT}/derived-data}"
+XCODE_VERSION="${XCODE_VERSION:-}"
+INVOKING_USER="${SUDO_USER:-$(id -un)}"
+
+run_root() {
+  if [[ ${EUID} -eq 0 ]]; then
+    "$@"
+    return
+  fi
+  sudo "$@"
+}
+
+resolve_user_home() {
+  local user="$1"
+  local home
+
+  home="$(dscl . -read "/Users/${user}" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
+  if [[ -n "${home}" ]]; then
+    printf '%s' "${home}"
+    return
+  fi
+
+  if [[ "${user}" == "$(id -un)" ]]; then
+    printf '%s' "${HOME}"
+    return
+  fi
+
+  eval "printf '%s' ~${user}"
+}
+
+run_as_invoking_user() {
+  local home
+
+  if [[ "${INVOKING_USER}" == "root" ]]; then
+    "$@"
+    return
+  fi
+
+  home="$(resolve_user_home "${INVOKING_USER}")"
+  if [[ ${EUID} -eq 0 ]]; then
+    sudo -u "${INVOKING_USER}" -H env HOME="${home}" USER="${INVOKING_USER}" LOGNAME="${INVOKING_USER}" "$@"
+    return
+  fi
+
+  HOME="${home}" USER="${INVOKING_USER}" LOGNAME="${INVOKING_USER}" "$@"
+}
+
+brew_prefix() {
+  if [[ -x /opt/homebrew/bin/brew ]]; then
+    echo /opt/homebrew
+    return
+  fi
+  if [[ -x /usr/local/bin/brew ]]; then
+    echo /usr/local
+    return
+  fi
+  echo /opt/homebrew
+}
+
+install_homebrew() {
+  if command -v brew >/dev/null 2>&1; then
+    return
+  fi
+
+  run_as_invoking_user /bin/bash -lc 'NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"'
+}
+
+ensure_brew_shellenv() {
+  local prefix
+  prefix="$(brew_prefix)"
+  if [[ ${EUID} -ne 0 ]]; then
+    eval "$("${prefix}/bin/brew" shellenv)"
+  fi
+}
+
+brew_exec() {
+  local prefix
+
+  prefix="$(brew_prefix)"
+  if [[ ! -x "${prefix}/bin/brew" ]]; then
+    echo "Homebrew is not installed or not in a supported prefix." >&2
+    exit 1
+  fi
+
+  run_as_invoking_user "${prefix}/bin/brew" "$@"
+}
+
+command_line_tools_major_version() {
+  local version
+
+  version="$(pkgutil --pkg-info=com.apple.pkg.CLTools_Executables 2>/dev/null | awk '/version:/{print $2}')"
+  if [[ -z "${version}" ]]; then
+    return
+  fi
+
+  printf '%s' "${version%%.*}"
+}
+
+required_clt_major_version() {
+  if [[ -z "${XCODE_VERSION}" ]]; then
+    return
+  fi
+  printf '%s' "${XCODE_VERSION%%.*}"
+}
+
+find_matching_clt_label() {
+  local version_filter="$1"
+
+  softwareupdate --list 2>/dev/null | awk -v version="${version_filter}" '
+    /^\* Label: Command Line Tools for Xcode / {
+      label = $0
+      sub(/^\* Label: /, "", label)
+      if (version == "" || index(label, version) > 0) {
+        print label
+        exit
+      }
+    }
+  '
+}
+
+ensure_command_line_tools() {
+  local installed_major
+  local required_major
+  local clt_label
+
+  required_major="$(required_clt_major_version)"
+  installed_major="$(command_line_tools_major_version)"
+
+  if [[ -n "${required_major}" && -n "${installed_major}" ]] && (( installed_major >= required_major )); then
+    return
+  fi
+
+  clt_label="$(find_matching_clt_label "${XCODE_VERSION}")"
+  if [[ -z "${clt_label}" ]]; then
+    echo "Command Line Tools are too old for Xcode ${XCODE_VERSION:-current}. Install the latest Command Line Tools from System Settings > Software Update, then rerun bootstrap-host." >&2
+    exit 1
+  fi
+
+  echo "Installing ${clt_label}. This may take a while." >&2
+  run_root softwareupdate --install "${clt_label}"
+}
+
+ensure_host_packages() {
+  brew_exec install jq python
+  ensure_command_line_tools
+  if brew_exec tap | grep -qx "xcodesorg/made"; then
+    brew_exec uninstall --formula xcodesorg/made/xcodes >/dev/null 2>&1 || true
+    brew_exec untap xcodesorg/made || true
+  fi
+  brew_exec install homebrew/core/xcodes
+}
+
+ensure_service_user_home() {
+  local home_path
+  local group
+
+  if [[ -z "${SERVICE_USER}" ]] || ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
+    return
+  fi
+
+  home_path="/Users/${SERVICE_USER}"
+  if [[ ! -d "${home_path}" ]]; then
+    run_root createhomedir -c -u "${SERVICE_USER}" >/dev/null
+  fi
+
+  if [[ -d "${home_path}" ]]; then
+    group="$(id -gn "${SERVICE_USER}" 2>/dev/null || echo staff)"
+    run_root chown -R "${SERVICE_USER}:${group}" "${home_path}"
+  fi
+}
+
+ensure_service_user() {
+  if [[ -z "${SERVICE_USER}" ]]; then
+    return
+  fi
+
+  if id -u "${SERVICE_USER}" >/dev/null 2>&1; then
+    ensure_service_user_home
+    return
+  fi
+
+  if [[ -z "${SERVICE_USER_PASSWORD}" ]]; then
+    echo "Skipping service user creation because both SERVICE_USER and SERVICE_USER_PASSWORD are required." >&2
+    return
+  fi
+
+  run_root sysadminctl -addUser "${SERVICE_USER}" \
+    -fullName "Xcode Server User" \
+    -shell /bin/zsh \
+    -home "/Users/${SERVICE_USER}" \
+    -password "${SERVICE_USER_PASSWORD}"
+
+  ensure_service_user_home
+}
+
+resolve_owner() {
+  if [[ -n "${SERVICE_USER}" ]] && id -u "${SERVICE_USER}" >/dev/null 2>&1; then
+    echo "${SERVICE_USER}"
+    return
+  fi
+  if [[ -n "${SUDO_USER:-}" ]] && id -u "${SUDO_USER}" >/dev/null 2>&1; then
+    echo "${SUDO_USER}"
+    return
+  fi
+  if [[ ${EUID} -ne 0 ]]; then
+    id -un
+    return
+  fi
+  echo root
+}
+
+ensure_directories() {
+  local owner
+  local group
+
+  owner="$(resolve_owner)"
+  group="$(id -gn "${owner}" 2>/dev/null || echo staff)"
+  run_root mkdir -p "${RUN_DIR}" "${LOG_DIR}" "${STATE_DIR}" "${ARTIFACT_DIR}" "${DERIVED_DATA_PATH}"
+  run_root chown -R "${owner}:${group}" "${RUN_DIR}" "${LOG_DIR}" "${STATE_DIR}" "${ARTIFACT_DIR}" "${DERIVED_DATA_PATH}"
+  run_root chmod 755 "${WORKER_ROOT}" "${RUN_DIR}" "${LOG_DIR}" "${STATE_DIR}" "${ARTIFACT_DIR}" "${DERIVED_DATA_PATH}"
+}
+
+check_filevault() {
+  local status
+  status="$(fdesetup status || true)"
+  if [[ "${status}" == *"Off."* ]]; then
+    return
+  fi
+
+  if [[ "${DISABLE_FILEVAULT:-0}" == "1" ]]; then
+    echo "Attempting to disable FileVault. macOS may prompt for authentication." >&2
+    run_root fdesetup disable
+    status="$(fdesetup status || true)"
+    if [[ "${status}" == *"Off."* ]]; then
+      return
+    fi
+  fi
+
+  echo "FileVault is enabled. Continuing bootstrap, but the Mac will still require disk unlock after reboot and will not support unattended restart behavior until FileVault is disabled." >&2
+}
+
+print_next_steps() {
+  local next_user
+  next_user="$(resolve_owner)"
+
+  cat <<EOF
+
+Host bootstrap completed.
+
+Next steps:
+1. Run ${ROOT_DIR}/bin/bootstrap-user as ${next_user}.
+2. Use ${ROOT_DIR}/bin/hostctl build for local builds once your repo configuration is set.
+3. Use ${ROOT_DIR}/bin/hostctl recreate-sim only on a GUI-capable host with simulator settings configured.
+EOF
+}
+
+install_homebrew
+ensure_brew_shellenv
+ensure_host_packages
+ensure_service_user
+check_filevault
+ensure_directories
+print_next_steps

@@ -1,0 +1,45 @@
+{
+  "api_host": "127.0.0.1",
+  "api_port": 8080,
+  "api_token": "",
+  "agent_shared_secret": "change-me-strong-secret",
+  "heartbeat_interval_seconds": 20,
+  "heartbeat_miss_limit": 2,
+  "dispatch_interval_seconds": 5,
+  "node_offline_after_seconds": 90,
+  "max_job_retries": 2,
+  "provider_preference": ["macstadium", "local"],
+  "db_path": "./.mac-orchestrator/db.sqlite",
+  "providers": [
+    {
+      "type": "macstadium",
+      "name": "macstadium",
+      "nodes": [
+        {
+          "node_id": "ms-example-01",
+          "provider": "macstadium",
+          "region": "us-east-1",
+          "zone": "a",
+          "hostname": "macstadium-edge-01",
+          "agent_url": "http://127.0.0.1:9001",
+          "labels": {
+            "pool": "macstadium",
+            "tier": "on-demand"
+          },
+          "xcode_versions": ["26.3"],
+          "runtimes": ["26.2", "18.0"],
+          "supports_screen_share": true,
+          "available_slots": 1,
+          "cost_per_hour": 0.0
+        }
+      ],
+      "min_warm_nodes": 1,
+      "warm_pool_command": ""
+    },
+    {
+      "type": "local",
+      "name": "local",
+      "nodes": []
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "world-model-trainer"
+version = "0.1.0"
+description = "Model-agnostic world-model training loop with 3D observations and 3D actions"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy>=1.26",
+  "torch>=2.2"
+]
+
+[project.scripts]
+world-model-train = "world_models.train:main"
+cerebras-chat = "cerebras_app.cli:main"
+mac-orchestrator = "orchestrator.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
