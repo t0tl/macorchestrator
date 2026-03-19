@@ -115,6 +115,11 @@ fi
 export PYTHONPATH="${REPO_DIR}/src"
 cd "${REPO_DIR}"
 
+if ! "${PYTHON_BIN}" -c "import orchestrator" >/dev/null 2>&1; then
+  echo "Python cannot import orchestrator from ${REPO_DIR}/src. Check repository path and PYTHONPATH." >&2
+  exit 1
+fi
+
 write_launchd() {
   local launch_user="${SUDO_USER:-$USER}"
   local uid
@@ -182,12 +187,20 @@ if command -v launchctl >/dev/null 2>&1 && write_launchd; then
   exit 0
 fi
 
+start_agent() {
+  if pgrep -f "orchestrator\.cli agent --config \"${AGENT_CONFIG_PATH}\"" >/dev/null 2>&1; then
+    return 0
+  fi
+
+  nohup env "PYTHONPATH=${REPO_DIR}/src" "${PYTHON_BIN}" -m orchestrator.cli agent --config "${AGENT_CONFIG_PATH}" >> "${LOG_FILE}" 2>&1 &
+}
+
 if command -v pgrep >/dev/null 2>&1; then
   if pgrep -f "orchestrator\.cli agent --config \"${AGENT_CONFIG_PATH}\"" >/dev/null 2>&1; then
     exit 0
   fi
 fi
 
-nohup "${PYTHON_BIN}" -m orchestrator.cli agent --config "${AGENT_CONFIG_PATH}" >> "${LOG_FILE}" 2>&1 &
+start_agent
 
 echo "Scaleway node bootstrap complete for ${NODE_ID}" >&2

@@ -175,12 +175,23 @@ the agent automatically via the template. The bootstrap script:
 The start command used is:
 
 ```bash
-python3 -m orchestrator.cli agent --config <generated-node-config>
+./bin/mac-orchestrator agent --config <generated-node-config>
+```
+
+If you ever need to start manually, use the same PYTHONPATH export to avoid module resolution issues:
+
+```bash
+export PYTHONPATH=/path/to/orchestrator/src
+cd /path/to/orchestrator
+./bin/mac-orchestrator agent --config config/node-agent.generated.json
 ```
 
 To make this work, your Scaleway image must expose port `9001`, and your controller URL should be reachable from the instance.
 
 The node registration payload sent by each instance is `MAC_NODE_PROVIDER_INSTANCE_ID`, `MAC_NODE_REGION`, and `MAC_NODE_ZONE`.
+
+Important: `controller_url` must be reachable from the mac instance itself. A default of `127.0.0.1` is only valid for
+on-host node/agent setups.
 
 Important: the controller reads these values from process environment, not only from plain `VAR=value` lines. If you keep them in `config/orchestrator.env`, make them exported before launch:
 
